@@ -116,31 +116,10 @@ func (m *RepositoryMemory) Set(_ context.Context, rules []Rule) error {
 func (m *RepositoryMemory) Match(ctx context.Context, method string, u *url.URL, protocol Protocol) (_ *Rule, err error) {
 	ctx, span := m.r.Tracer(ctx).Tracer().Start(ctx, "RepositoryMemory.Match")
 	defer otelx.End(span, &err)
-	_ = ctx
 
-	if u == nil {
-		return nil, errors.WithStack(errors.New("nil URL provided"))
-	}
-
-	m.Lock()
-	defer m.Unlock()
-
-	var rules []*Rule
-	for k := range m.rules {
-		r := &m.rules[k]
-		if matched, err := r.IsMatching(m.matchingStrategy, method, u, protocol); err != nil {
-			return nil, errors.WithStack(err)
-		} else if matched {
-			rules = append(rules, r)
-		}
-	}
-	for k := range m.invalidRules {
-		r := &m.invalidRules[k]
-		if matched, err := r.IsMatching(m.matchingStrategy, method, u, protocol); err != nil {
-			return nil, errors.WithStack(err)
-		} else if matched {
-			rules = append(rules, r)
-		}
+	rules, err := m.MatchAll(ctx, method, u, protocol)
+	if err != nil {
+		return nil, err
 	}
 
 	if len(rules) == 0 {
@@ -151,6 +130,42 @@ func (m *RepositoryMemory) Match(ctx context.Context, method string, u *url.URL,
 
 	span.SetAttributes(attribute.String("matched_rule_id", rules[0].ID))
 	return rules[0], nil
+}
+
+// MatchAll returns every stored rule, valid or not, that matches the request.
+// Match serves a request only when this returns exactly one rule.
+func (m *RepositoryMemory) MatchAll(_ context.Context, method string, u *url.URL, protocol Protocol) ([]*Rule, error) {
+	if u == nil {
+		return nil, errors.WithStack(errors.New("nil URL provided"))
+	}
+
+	m.Lock()
+	defer m.Unlock()
+
+	rules := make([]*Rule, 0, len(m.rules)+len(m.invalidRules))
+	for k := range m.rules {
+		rules = append(rules, &m.rules[k])
+	}
+	for k := range m.invalidRules {
+		rules = append(rules, &m.invalidRules[k])
+	}
+	return MatchAll(rules, m.matchingStrategy, method, u, protocol)
+}
+
+// MatchAll returns the rules that match the request, in order. It stops at
+// the first rule that fails to match (for example a regexp timeout).
+//
+// Like Rule.IsMatching, it cleans u.Path in place.
+func MatchAll(rules []*Rule, strategy configuration.MatchingStrategy, method string, u *url.URL, protocol Protocol) ([]*Rule, error) {
+	var matched []*Rule
+	for _, r := range rules {
+		if ok, err := r.IsMatching(strategy, method, u, protocol); err != nil {
+			return nil, errors.WithStack(err)
+		} else if ok {
+			matched = append(matched, r)
+		}
+	}
+	return matched, nil
 }
 
 func (m *RepositoryMemory) ReadyChecker(r *http.Request) error {

@@ -113,6 +113,9 @@ func runAPI(d driver.Registry, n *negroni.Negroni, logger *logrusx.Logger, prom 
 		d.HealthHandler().SetHealthRoutes(router, true)
 		d.CredentialHandler().SetRoutes(router)
 		d.DecisionHandler().SetRoutes(router)
+		if d.Config().APIDryRunEnabled() {
+			api.NewDryRunHandler(d).SetRoutes(router)
+		}
 		router.Handle("/", serverx.DefaultNotFoundHandler)
 
 		promHidePaths := d.Config().PrometheusHideRequestPaths()
