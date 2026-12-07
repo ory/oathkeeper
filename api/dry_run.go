@@ -4,12 +4,12 @@
 package api
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
-	"text/template"
+	"path"
 
 	"github.com/pkg/errors"
 
@@ -86,7 +86,7 @@ type RuleValidation struct {
 }
 
 // swagger:parameters validateRules
-type validateRulesParameters struct {
+type validateRulesParameters struct { //nolint:unused // read by the swagger generator
 	// in: body
 	Body ValidateRulesRequest
 }
@@ -191,7 +191,7 @@ type MatchRulesResponse struct {
 }
 
 // swagger:parameters matchRules
-type matchRulesParameters struct {
+type matchRulesParameters struct { //nolint:unused // read by the swagger generator
 	// in: body
 	Body MatchRulesRequest
 }
@@ -232,6 +232,12 @@ func (h *DryRunHandler) matchRules(w http.ResponseWriter, r *http.Request) {
 		h.r.Writer().WriteError(w, r, err)
 		return
 	}
+	// The query takes no part in matching. Clean the path as Rule.IsMatching
+	// does, so that the response shows it even when no rule compares URLs.
+	u.RawQuery = ""
+	if u.Path != "" {
+		u.Path = path.Clean(u.Path)
+	}
 
 	strategy, err := h.r.RuleRepository().MatchingStrategy(r.Context())
 	if err != nil {
@@ -258,7 +264,6 @@ func (h *DryRunHandler) matchRules(w http.ResponseWriter, r *http.Request) {
 		matched, err = rule.MatchAll(rules, strategy, req.Method, u, rule.ProtocolHTTP)
 	}
 
-	// MatchAll cleans u.Path like the proxy does, so u is now the URL as matched.
 	res := MatchRulesResponse{URL: u.String(), Matched: []string{}}
 	switch {
 	case err != nil:
@@ -300,7 +305,7 @@ type RenderTemplateSession struct {
 	MatchContext struct {
 		// Use the capture_groups returned by POST /rules/match.
 		RegexpCaptureGroups []string `json:"regexp_capture_groups"`
-		// Use the url returned by POST /rules/match.
+		// Use the url returned by POST /rules/match, with the request's query if the template reads it.
 		URL    string      `json:"url"`
 		Method string      `json:"method"`
 		Header http.Header `json:"header"`
@@ -318,7 +323,7 @@ type RenderTemplateResponse struct {
 }
 
 // swagger:parameters renderTemplate
-type renderTemplateParameters struct {
+type renderTemplateParameters struct { //nolint:unused // read by the swagger generator
 	// in: body
 	Body RenderTemplateRequest
 }
@@ -328,8 +333,10 @@ type renderTemplateParameters struct {
 // # Render a Template
 //
 // Executes a template against an authentication session with the template engine and functions the header, cookie,
-// id_token and remote_json handlers use, except env and expandenv, which fail here so that the endpoint does not
-// disclose the environment of the Oathkeeper process.
+// id_token and remote_json handlers use, except env, expandenv and getHostByName, which fail here so that the endpoint
+// does not disclose the environment of the Oathkeeper process or reach the network. The functions that build a value
+// of a requested size (repeat, indent, until, seq, rand...) and the rendered value are limited to 1 MiB, and lists to
+// 65536 items.
 //
 // Served only when `serve.api.dry_run.enabled` is true.
 //
@@ -373,13 +380,13 @@ func (h *DryRunHandler) renderTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var res RenderTemplateResponse
-	t, err := x.NewTemplate("dry_run").Funcs(disabledTemplateFuncs).Parse(req.Template)
+	t, err := x.NewTemplate("dry_run").Funcs(dryRunTemplateFuncs).Parse(req.Template)
 	if err != nil {
 		res.Error = err.Error()
 		h.r.Writer().Write(w, r, &res)
 		return
 	}
-	var b bytes.Buffer
+	b := limitedBuffer{max: dryRunMaxRenderBytes}
 	if err := t.Execute(&b, session); err != nil {
 		res.Error = err.Error()
 		h.r.Writer().Write(w, r, &res)
@@ -388,13 +395,6 @@ func (h *DryRunHandler) renderTemplate(w http.ResponseWriter, r *http.Request) {
 	res.Value = b.String()
 
 	h.r.Writer().Write(w, r, &res)
-}
-
-// disabledTemplateFuncs replaces the template functions that read the
-// environment of the Oathkeeper process.
-var disabledTemplateFuncs = template.FuncMap{
-	"env":       func(string) (string, error) { return "", errors.New("env is not available in dry-run rendering") },
-	"expandenv": func(string) (string, error) { return "", errors.New("expandenv is not available in dry-run rendering") },
 }
 
 // errorWithReason appends the reason of a herodot error, which carries the
@@ -413,6 +413,10 @@ func decodeDryRunBody(w http.ResponseWriter, r *http.Request, dest interface{}) 
 	if err := d.Decode(dest); err != nil {
 		return errors.WithStack(herodot.ErrBadRequest().WithReasonf("invalid request body: %s", err))
 	}
+	// Reject trailing data, which also makes the size limit apply to the whole body.
+	if err := d.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.WithStack(herodot.ErrBadRequest().WithReason("invalid request body: unexpected data after the JSON value"))
+	}
 	return nil
 }
 
@@ -424,6 +428,6 @@ func parseDryRunURL(raw string) (*url.URL, error) {
 	if u.Scheme == "" || u.Host == "" {
 		return nil, errors.WithStack(herodot.ErrBadRequest().WithReason(fmt.Sprintf("url %q must be absolute (scheme://host/path)", raw)))
 	}
-	u.RawQuery, u.Fragment, u.RawFragment = "", "", ""
+	u.Fragment, u.RawFragment = "", ""
 	return u, nil
 }
