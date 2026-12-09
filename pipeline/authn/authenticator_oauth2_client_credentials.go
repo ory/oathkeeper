@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dgraph-io/ristretto/v2"
@@ -42,6 +43,9 @@ type AuthenticatorOAuth2ClientCredentials struct {
 
 	TokenCache *ristretto.Cache[string, []byte]
 	cacheTTL   *time.Duration
+	// mu guards client and cacheTTL, and makes concurrent first requests
+	// create a single TokenCache.
+	mu sync.Mutex
 }
 
 type AuthenticatorOAuth2ClientCredentialsRetryConfiguration struct {
@@ -70,6 +74,8 @@ func (a *AuthenticatorOAuth2ClientCredentials) Config(config json.RawMessage) (*
 	if err != nil {
 		return nil, err
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.client = client
 	if cacheTTL != nil {
 		a.cacheTTL = cacheTTL
@@ -114,6 +120,11 @@ func (a *AuthenticatorOAuth2ClientCredentials) config(config json.RawMessage) (*
 	var c AuthenticatorOAuth2Configuration
 	if err := a.d.Config().AuthenticatorConfig(a.GetID(), config, &c); err != nil {
 		return nil, nil, nil, NewErrAuthenticatorMisconfigured(a, err)
+	}
+	// Config builds the token cache from max_tokens, which must not be
+	// negative; zero means the default.
+	if c.Cache.MaxTokens < 0 {
+		return nil, nil, nil, NewErrAuthenticatorMisconfigured(a, errors.New("cache.max_tokens must not be negative"))
 	}
 
 	if c.Retry == nil {
@@ -181,13 +192,17 @@ func (a *AuthenticatorOAuth2ClientCredentials) TokenToCache(config *Authenticato
 
 	key := ClientCredentialsConfigToKey(clientCredentials)
 
+	a.mu.Lock()
+	cacheTTL := a.cacheTTL
+	a.mu.Unlock()
+
 	if v, err := json.Marshal(token); err != nil {
 		return
-	} else if a.cacheTTL != nil {
+	} else if cacheTTL != nil {
 		// Allow up-to at most the cache TTL, otherwise use token expiry
 		ttl := time.Until(token.Expiry)
-		if ttl > *a.cacheTTL {
-			ttl = *a.cacheTTL
+		if ttl > *cacheTTL {
+			ttl = *cacheTTL
 		}
 
 		a.TokenCache.SetWithTTL(key, v, 1, ttl)
