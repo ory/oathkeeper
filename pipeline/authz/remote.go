@@ -140,20 +140,32 @@ func (a *AuthorizerRemote) Validate(config json.RawMessage) error {
 		return NewErrAuthorizerNotEnabled(a)
 	}
 
-	_, err := a.Config(config)
+	// Do not replace a.client: requests being authorized use it.
+	_, _, err := a.config(config)
 	return err
 }
 
 // Config merges config and the authorizer's configuration and validates the
 // resulting configuration. It reports an error if the configuration is invalid.
 func (a *AuthorizerRemote) Config(config json.RawMessage) (*AuthorizerRemoteConfiguration, error) {
+	c, client, err := a.config(config)
+	if err != nil {
+		return nil, err
+	}
+	a.client = client
+	return c, nil
+}
+
+// config is Config without side effects: it returns the HTTP client for the
+// configuration instead of setting it.
+func (a *AuthorizerRemote) config(config json.RawMessage) (*AuthorizerRemoteConfiguration, *http.Client, error) {
 	const (
 		defaultTimeout = "500ms"
 		defaultMaxWait = "1s"
 	)
 	var c AuthorizerRemoteConfiguration
 	if err := a.d.Config().AuthorizerConfig(a.GetID(), config, &c); err != nil {
-		return nil, NewErrAuthorizerMisconfigured(a, err)
+		return nil, nil, NewErrAuthorizerMisconfigured(a, err)
 	}
 
 	if c.Retry == nil {
@@ -168,12 +180,12 @@ func (a *AuthorizerRemote) Config(config json.RawMessage) (*AuthorizerRemoteConf
 	}
 	duration, err := time.ParseDuration(c.Retry.Timeout)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	maxWait, err := time.ParseDuration(c.Retry.MaxWait)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	timeout := time.Millisecond * duration
 	client := httpx.NewResilientClient(
@@ -181,7 +193,5 @@ func (a *AuthorizerRemote) Config(config json.RawMessage) (*AuthorizerRemoteConf
 		httpx.ResilientClientWithConnectionTimeout(timeout),
 	).StandardClient()
 	client.Transport = otelhttp.NewTransport(client.Transport)
-	a.client = client
-
-	return &c, nil
+	return &c, client, nil
 }

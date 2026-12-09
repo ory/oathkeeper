@@ -222,6 +222,11 @@ func (v *KoanfProvider) APIServeAddress() string {
 	)
 }
 
+// APIDryRunEnabled reports whether the API serves the dry-run endpoints.
+func (v *KoanfProvider) APIDryRunEnabled() bool {
+	return v.source.BoolF(APIDryRunEnabled, false)
+}
+
 func (v *KoanfProvider) PrometheusServeAddress() string {
 	return fmt.Sprintf(
 		"%s:%d",

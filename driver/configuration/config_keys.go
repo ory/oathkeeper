@@ -17,6 +17,7 @@ const (
 	APIReadTimeout                      Key = "serve.api.timeout.read"
 	APIWriteTimeout                     Key = "serve.api.timeout.write"
 	APIIdleTimeout                      Key = "serve.api.timeout.idle"
+	APIDryRunEnabled                    Key = "serve.api.dry_run.enabled"
 	PrometheusServeAddressHost          Key = "serve.prometheus.host"
 	PrometheusServeAddressPort          Key = "serve.prometheus.port"
 	PrometheusServeMetricsPath          Key = "serve.prometheus.metrics_path"

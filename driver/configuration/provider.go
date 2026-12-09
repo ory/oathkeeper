@@ -69,6 +69,7 @@ type Configuration interface {
 
 	ProxyServeAddress() string
 	APIServeAddress() string
+	APIDryRunEnabled() bool
 
 	PrometheusServeAddress() string
 	PrometheusMetricsPath() string

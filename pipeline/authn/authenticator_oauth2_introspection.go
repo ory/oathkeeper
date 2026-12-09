@@ -70,6 +70,9 @@ type AuthenticatorOAuth2Introspection struct {
 	clientMap map[string]*http.Client
 	mu        sync.RWMutex
 
+	// cacheMu guards TokenCache and cacheTTL, which the first requests
+	// authenticated with a rule set up concurrently.
+	cacheMu    sync.Mutex
 	TokenCache *ristretto.Cache[string, []byte]
 	cacheTTL   *time.Duration
 }
@@ -81,9 +84,16 @@ func NewAuthenticatorOAuth2Introspection(d dependencies) *AuthenticatorOAuth2Int
 func (a *AuthenticatorOAuth2Introspection) GetID() string { return "oauth2_introspection" }
 
 func (a *AuthenticatorOAuth2Introspection) WaitForCache() {
-	if a.TokenCache != nil {
-		a.TokenCache.Wait()
+	if cache, _ := a.cache(); cache != nil {
+		cache.Wait()
 	}
+}
+
+// cache returns the token cache and its TTL.
+func (a *AuthenticatorOAuth2Introspection) cache() (*ristretto.Cache[string, []byte], *time.Duration) {
+	a.cacheMu.Lock()
+	defer a.cacheMu.Unlock()
+	return a.TokenCache, a.cacheTTL
 }
 
 type Audience []string
@@ -145,7 +155,8 @@ func (a *AuthenticatorOAuth2Introspection) TokenFromCache(config *AuthenticatorO
 	}
 
 	key := TokenCacheKey(token, config.IntrospectionURL)
-	i, found := a.TokenCache.Get(key)
+	cache, _ := a.cache()
+	i, found := cache.Get(key)
 	if !found {
 		return nil
 	}
@@ -172,10 +183,11 @@ func (a *AuthenticatorOAuth2Introspection) TokenToCache(config *AuthenticatorOAu
 		return
 	}
 
-	if a.cacheTTL != nil {
-		a.TokenCache.SetWithTTL(key, v, 1, *a.cacheTTL)
+	cache, ttl := a.cache()
+	if ttl != nil {
+		cache.SetWithTTL(key, v, 1, *ttl)
 	} else {
-		a.TokenCache.Set(key, v, 1)
+		cache.Set(key, v, 1)
 	}
 }
 
@@ -299,15 +311,47 @@ func (a *AuthenticatorOAuth2Introspection) Validate(config json.RawMessage) erro
 		return NewErrAuthenticatorNotEnabled(a)
 	}
 
-	_, _, err := a.Config(config)
+	// Do not call Config: it adds an HTTP client to clientMap and can clear
+	// the token cache and change its TTL, which requests being
+	// authenticated use.
+	_, err := a.parseConfig(config)
 	return err
 }
 
-func (a *AuthenticatorOAuth2Introspection) Config(config json.RawMessage) (*AuthenticatorOAuth2IntrospectionConfiguration, *http.Client, error) {
+// parseConfig decodes and checks the configuration, failing on the values
+// Config would reject, without changing the authenticator.
+func (a *AuthenticatorOAuth2Introspection) parseConfig(config json.RawMessage) (*AuthenticatorOAuth2IntrospectionConfiguration, error) {
 	var c AuthenticatorOAuth2IntrospectionConfiguration
 	if err := a.d.Config().AuthenticatorConfig(a.GetID(), config, &c); err != nil {
-		return nil, nil, NewErrAuthenticatorMisconfigured(a, err)
+		return nil, NewErrAuthenticatorMisconfigured(a, err)
 	}
+	if c.Retry != nil {
+		for _, d := range []string{c.Retry.Timeout, c.Retry.MaxWait} {
+			if d == "" {
+				continue
+			}
+			if _, err := time.ParseDuration(d); err != nil {
+				return nil, errors.WithStack(err)
+			}
+		}
+	}
+	if c.Cache.TTL != "" {
+		if _, err := time.ParseDuration(c.Cache.TTL); err != nil {
+			return nil, err
+		}
+	}
+	if c.Cache.MaxCost < 0 {
+		return nil, NewErrAuthenticatorMisconfigured(a, errors.New("cache.max_cost must not be negative"))
+	}
+	return &c, nil
+}
+
+func (a *AuthenticatorOAuth2Introspection) Config(config json.RawMessage) (*AuthenticatorOAuth2IntrospectionConfiguration, *http.Client, error) {
+	pc, err := a.parseConfig(config)
+	if err != nil {
+		return nil, nil, err
+	}
+	c := *pc
 
 	rawKey, err := json.Marshal(&c)
 	if err != nil {
@@ -368,6 +412,9 @@ func (a *AuthenticatorOAuth2Introspection) Config(config json.RawMessage) (*Auth
 		a.clientMap[clientKey] = client
 		a.mu.Unlock()
 	}
+
+	a.cacheMu.Lock()
+	defer a.cacheMu.Unlock()
 
 	if c.Cache.TTL != "" {
 		cacheTTL, err := time.ParseDuration(c.Cache.TTL)

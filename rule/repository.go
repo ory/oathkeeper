@@ -6,6 +6,7 @@ package rule
 import (
 	"context"
 	"net/http"
+	"net/url"
 
 	"github.com/ory/oathkeeper/driver/configuration"
 )
@@ -18,4 +19,8 @@ type Repository interface {
 	MatchingStrategy(context.Context) (configuration.MatchingStrategy, error)
 	SetMatchingStrategy(context.Context, configuration.MatchingStrategy) error
 	ReadyChecker(*http.Request) error
+
+	// MatchAll returns every rule that matches the request. Matcher.Match
+	// serves a request only when exactly one rule matches.
+	MatchAll(ctx context.Context, method string, u *url.URL, protocol Protocol) ([]*Rule, error)
 }

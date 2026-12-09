@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dgraph-io/ristretto/v2"
@@ -42,6 +43,9 @@ type AuthenticatorOAuth2ClientCredentials struct {
 
 	TokenCache *ristretto.Cache[string, []byte]
 	cacheTTL   *time.Duration
+	// mu guards client and cacheTTL, and makes concurrent first requests
+	// create a single TokenCache.
+	mu sync.Mutex
 }
 
 type AuthenticatorOAuth2ClientCredentialsRetryConfiguration struct {
@@ -60,51 +64,21 @@ func (a *AuthenticatorOAuth2ClientCredentials) Validate(config json.RawMessage) 
 		return NewErrAuthenticatorNotEnabled(a)
 	}
 
-	_, err := a.Config(config)
+	// Do not set a.client or a.cacheTTL: requests being authenticated use them.
+	_, _, _, err := a.config(config)
 	return err
 }
 
 func (a *AuthenticatorOAuth2ClientCredentials) Config(config json.RawMessage) (*AuthenticatorOAuth2Configuration, error) {
-	const (
-		defaultTimeout = "1s"
-		defaultMaxWait = "2s"
-	)
-	var c AuthenticatorOAuth2Configuration
-	if err := a.d.Config().AuthenticatorConfig(a.GetID(), config, &c); err != nil {
-		return nil, NewErrAuthenticatorMisconfigured(a, err)
-	}
-
-	if c.Retry == nil {
-		c.Retry = &AuthenticatorOAuth2ClientCredentialsRetryConfiguration{Timeout: defaultTimeout, MaxWait: defaultMaxWait}
-	} else {
-		if c.Retry.Timeout == "" {
-			c.Retry.Timeout = defaultTimeout
-		}
-		if c.Retry.MaxWait == "" {
-			c.Retry.MaxWait = defaultMaxWait
-		}
-	}
-	duration, err := time.ParseDuration(c.Retry.Timeout)
+	c, client, cacheTTL, err := a.config(config)
 	if err != nil {
 		return nil, err
 	}
-
-	maxWait, err := time.ParseDuration(c.Retry.MaxWait)
-	if err != nil {
-		return nil, err
-	}
-	timeout := time.Millisecond * duration
-	a.client = httpx.NewResilientClient(
-		httpx.ResilientClientWithMaxRetryWait(maxWait),
-		httpx.ResilientClientWithConnectionTimeout(timeout),
-	).StandardClient()
-
-	if c.Cache.TTL != "" {
-		cacheTTL, err := time.ParseDuration(c.Cache.TTL)
-		if err != nil {
-			return nil, err
-		}
-		a.cacheTTL = &cacheTTL
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.client = client
+	if cacheTTL != nil {
+		a.cacheTTL = cacheTTL
 	}
 
 	if a.TokenCache == nil {
@@ -133,7 +107,61 @@ func (a *AuthenticatorOAuth2ClientCredentials) Config(config json.RawMessage) (*
 		a.TokenCache = cache
 	}
 
-	return &c, nil
+	return c, nil
+}
+
+// config is Config without side effects: it returns the HTTP client and the
+// cache TTL (nil when not configured) instead of setting them.
+func (a *AuthenticatorOAuth2ClientCredentials) config(config json.RawMessage) (*AuthenticatorOAuth2Configuration, *http.Client, *time.Duration, error) {
+	const (
+		defaultTimeout = "1s"
+		defaultMaxWait = "2s"
+	)
+	var c AuthenticatorOAuth2Configuration
+	if err := a.d.Config().AuthenticatorConfig(a.GetID(), config, &c); err != nil {
+		return nil, nil, nil, NewErrAuthenticatorMisconfigured(a, err)
+	}
+	// Config builds the token cache from max_tokens, which must not be
+	// negative; zero means the default.
+	if c.Cache.MaxTokens < 0 {
+		return nil, nil, nil, NewErrAuthenticatorMisconfigured(a, errors.New("cache.max_tokens must not be negative"))
+	}
+
+	if c.Retry == nil {
+		c.Retry = &AuthenticatorOAuth2ClientCredentialsRetryConfiguration{Timeout: defaultTimeout, MaxWait: defaultMaxWait}
+	} else {
+		if c.Retry.Timeout == "" {
+			c.Retry.Timeout = defaultTimeout
+		}
+		if c.Retry.MaxWait == "" {
+			c.Retry.MaxWait = defaultMaxWait
+		}
+	}
+	duration, err := time.ParseDuration(c.Retry.Timeout)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	maxWait, err := time.ParseDuration(c.Retry.MaxWait)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	timeout := time.Millisecond * duration
+	client := httpx.NewResilientClient(
+		httpx.ResilientClientWithMaxRetryWait(maxWait),
+		httpx.ResilientClientWithConnectionTimeout(timeout),
+	).StandardClient()
+
+	var cacheTTL *time.Duration
+	if c.Cache.TTL != "" {
+		ttl, err := time.ParseDuration(c.Cache.TTL)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		cacheTTL = &ttl
+	}
+
+	return &c, client, cacheTTL, nil
 }
 
 func ClientCredentialsConfigToKey(cc clientcredentials.Config) string {
@@ -164,13 +192,17 @@ func (a *AuthenticatorOAuth2ClientCredentials) TokenToCache(config *Authenticato
 
 	key := ClientCredentialsConfigToKey(clientCredentials)
 
+	a.mu.Lock()
+	cacheTTL := a.cacheTTL
+	a.mu.Unlock()
+
 	if v, err := json.Marshal(token); err != nil {
 		return
-	} else if a.cacheTTL != nil {
+	} else if cacheTTL != nil {
 		// Allow up-to at most the cache TTL, otherwise use token expiry
 		ttl := time.Until(token.Expiry)
-		if ttl > *a.cacheTTL {
-			ttl = *a.cacheTTL
+		if ttl > *cacheTTL {
+			ttl = *cacheTTL
 		}
 
 		a.TokenCache.SetWithTTL(key, v, 1, ttl)
