@@ -1181,7 +1181,7 @@
             "dry_run": {
               "type": "object",
               "title": "Dry-Run Endpoints",
-              "description": "Serve POST /rules/validate, POST /rules/match and POST /templates/render. They run access rules and templates sent in the request through the same code as the proxy, without loading them and without calling any handler.",
+              "description": "Serve POST /rules/validate, POST /rules/match and POST /templates/render. They run access rules and templates sent in the request through the same code as the proxy, without loading them and without calling any handler. A template render is limited in memory but not in CPU time and cannot be cancelled: serve this API to trusted callers only, or run the dry-run endpoints on a separate instance with CPU limits and no proxy traffic.",
               "additionalProperties": false,
               "properties": {
                 "enabled": {

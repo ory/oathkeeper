@@ -265,6 +265,7 @@ func TestDryRunRenderTemplate(t *testing.T) {
 		`{{ printf "%2000000d" 1 }}`,
 		`{{ printf "%[1]*[2]d%[1]*[2]d" 1000000 1 }}`,
 		`{{ printf (repeat 30000 "%[1]s") (repeat 100000 "x") }}`,
+		`{{ printf (repeat 100000 "%[") }}`,
 	} {
 		t.Run("size is bounded: "+tpl, func(t *testing.T) {
 			var res api.RenderTemplateResponse

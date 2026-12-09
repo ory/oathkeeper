@@ -36,6 +36,7 @@ var (
 	errDryRunRenderTooLarge = errors.Errorf("a value exceeds the dry-run limit of %d bytes", dryRunMaxRenderBytes)
 	errDryRunRenderBudget   = errors.Errorf("the template functions returned more than the dry-run limit of %d bytes in total", dryRunMaxRenderTotal)
 	errDryRunListTooLong    = errors.Errorf("the list exceeds the dry-run limit of %d items", dryRunMaxRenderItems)
+	errDryRunPrintfIndexes  = errors.Errorf("the argument indexes of the printf format exceed the dry-run limit of %d bytes scanned", dryRunMaxRenderBytes)
 )
 
 // newDryRunTemplateFuncs returns, for one dry-run render, the template
@@ -84,7 +85,7 @@ func dryRunCheckedFuncs(sprigFuncs template.FuncMap) template.FuncMap {
 	repeat := sprigFuncs["repeat"].(func(int, string) string)
 	indent := sprigFuncs["indent"].(func(int, string) string)
 	nindent := sprigFuncs["nindent"].(func(int, string) string)
-	join := sprigFuncs["join"].(func(string, interface{}) string)
+	toStrings := sprigFuncs["toStrings"].(func(interface{}) []string)
 	wrapWith := sprigFuncs["wrapWith"].(func(int, string, string) string)
 	replace := sprigFuncs["replace"].(func(string, string, string) string)
 	randBytes := sprigFuncs["randBytes"].(func(int) (string, error))
@@ -101,27 +102,13 @@ func dryRunCheckedFuncs(sprigFuncs template.FuncMap) template.FuncMap {
 			return f(count)
 		}
 	}
-	// Each match is replaced by repl with its $ references expanded. A
-	// reference expands to a capture, which is part of the match, so the
-	// expansion is at most len(repl) plus the match for each $ in repl.
 	regexReplace := func(name string, literal bool) interface{} {
 		bound := func(regex, s, repl string) {
 			re, err := regexp.Compile(regex)
 			if err != nil {
 				return // The function reports the error.
 			}
-			var refs, count, matched int64
-			if !literal {
-				refs = int64(strings.Count(repl, "$"))
-			}
-			// ReplaceAllStringFunc visits the matches ReplaceAllString
-			// replaces; returning "" keeps its result within len(s).
-			re.ReplaceAllStringFunc(s, func(m string) string {
-				count++
-				matched += int64(len(m))
-				return ""
-			})
-			checkSize(mulAdd(count, int64(len(repl)), mulAdd(refs, matched, int64(len(s))-matched)))
+			checkSize(regexReplaceSize(re, s, repl, literal))
 		}
 		switch f := sprigFuncs[name].(type) {
 		case func(string, string, string) string:
@@ -151,11 +138,16 @@ func dryRunCheckedFuncs(sprigFuncs template.FuncMap) template.FuncMap {
 			checkIndentSize(spaces, s)
 			return nindent(spaces, s)
 		},
+		// join is Sprig's join: it converts v with toStrings, which drops
+		// nil values, and checks the size before joining.
 		"join": func(sep string, v interface{}) string {
-			if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
-				checkSize(mulAdd(int64(rv.Len()), int64(len(sep)), 0))
+			strs := toStrings(v)
+			var n int64
+			for _, s := range strs {
+				n += int64(len(s))
 			}
-			return join(sep, v)
+			checkSize(mulAdd(int64(max(len(strs)-1, 0)), int64(len(sep)), n))
+			return strings.Join(strs, sep)
 		},
 		// wrapWith inserts sep at most once for each character of str.
 		"wrapWith": func(l int, sep, str string) string {

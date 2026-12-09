@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -31,21 +32,21 @@ func dryRunPrintf(format string, args ...interface{}) string {
 			continue
 		}
 		call[i] = a
-		if u.prints == 0 {
-			continue
-		}
 		v := reflect.ValueOf(a)
 		typeName := "<nil>"
 		if a != nil {
 			typeName = v.Type().String()
 		}
+		// %T prints the type name, padded to the width.
+		b.used = mulAdd(u.types, int64(len(typeName)), mulAdd(1, u.typeWid, b.used))
+		if u.prints == 0 {
+			continue
+		}
 		// No verb writes more than a few times the memory a value holds,
 		// plus the width and precision for each of its scalar values.
 		each := mulAdd(16, valueSize(v, dryRunMaxRenderBytes), 64+int64(len(typeName)))
 		b.used = mulAdd(u.prints, each, b.used)
-		if u.pad > 0 {
-			b.used = mulAdd(leafCount(v, dryRunMaxRenderBytes/u.pad+1), u.pad, b.used)
-		}
+		b.used = mulAdd(1, padding(v, u.wid, u.prec, dryRunMaxRenderBytes-b.used), b.used)
 	}
 	if b.used > dryRunMaxRenderBytes {
 		panic(errDryRunRenderTooLarge)
@@ -75,9 +76,7 @@ func (o printfOperand) Format(s fmt.State, verb rune) {
 	}
 	wid, _ := s.Width()
 	prec, _ := s.Precision()
-	// fmt pads each scalar of a composite value.
-	if pad := int64(wid) + int64(prec); pad > 0 &&
-		mulAdd(leafCount(reflect.ValueOf(o.v), dryRunMaxRenderBytes/pad+1), pad, b.used) > dryRunMaxRenderBytes {
+	if mulAdd(1, padding(reflect.ValueOf(o.v), int64(wid), int64(prec), dryRunMaxRenderBytes-b.used), b.used) > dryRunMaxRenderBytes {
 		b.exceeded = true
 		return
 	}
@@ -95,9 +94,12 @@ type printfUse struct {
 	// width or precision operand, an argument of %T, %p or %w, or an extra
 	// argument.
 	unwrapped bool
-	// prints counts the directives that print the argument, and pad sums
-	// their widths and precisions.
-	prints, pad int64
+	// prints counts the directives other than %T that print the argument,
+	// and wid and prec sum their widths and precisions.
+	prints, wid, prec int64
+	// types counts the %T directives of the argument, and typeWid sums
+	// their widths.
+	types, typeWid int64
 }
 
 // planPrintf follows fmt's parsing of format (fmt/print.go, doPrintf) and
@@ -111,9 +113,22 @@ func planPrintf(format string, args []interface{}) (fixed int64, uses []printfUs
 	reordered := false
 	goodArgNum := true
 
+	// fmt looks for the ] of an argument index up to the end of the format,
+	// so indexes without a near ] make it scan the format again and again.
+	// nextClose is the first ] at or after the index being parsed.
+	nextClose, scanned := -1, 0
 	argNumber := func(argNum, i int) (int, int, bool) {
 		if len(format) <= i || format[i] != '[' {
 			return argNum, i, false
+		}
+		if nextClose < i {
+			nextClose = len(format)
+			if j := strings.IndexByte(format[i:], ']'); j >= 0 {
+				nextClose = i + j
+			}
+		}
+		if scanned += nextClose - i; scanned > dryRunMaxRenderBytes {
+			panic(errDryRunPrintfIndexes)
 		}
 		reordered = true
 		index, wid, ok := printfParseArgNumber(format[i:])
@@ -208,12 +223,18 @@ func planPrintf(format string, args []interface{}) (fixed int64, uses []printfUs
 			fixed += int64(len("%!(BADINDEX)") + size)
 		default:
 			u := &uses[argNum]
-			u.prints++
-			u.pad = mulAdd(1, int64(wid)+int64(prec), u.pad)
 			// fmt prints the type of a %T argument, and the type of a %p or
 			// %w argument it cannot format with that verb.
 			if verb == 'T' || verb == 'p' || verb == 'w' {
 				u.unwrapped = true
+			}
+			if verb == 'T' {
+				u.types++
+				u.typeWid = mulAdd(1, int64(wid), u.typeWid)
+			} else {
+				u.prints++
+				u.wid = mulAdd(1, int64(wid), u.wid)
+				u.prec = mulAdd(1, int64(prec), u.prec)
 			}
 			argNum++
 		}
@@ -291,9 +312,14 @@ func printfIntFromArg(a []interface{}, argNum int) (num int, isInt bool, newArgN
 	return
 }
 
-// leafCount counts the scalar values in v, which fmt pads one by one. It
-// stops counting once the count exceeds limit.
-func leafCount(v reflect.Value, limit int64) int64 {
+// padding returns an upper bound of the bytes that a width and precision
+// add when fmt prints v, or a value above limit. fmt pads each scalar of a
+// composite value to the width, and a precision sets the minimum number of
+// digits of a number; for strings and byte slices it only cuts.
+func padding(v reflect.Value, wid, prec, limit int64) int64 {
+	if wid <= 0 && prec <= 0 {
+		return 0
+	}
 	var n int64
 	var walk func(v reflect.Value, depth int)
 	walk = func(v reflect.Value, depth int) {
@@ -320,12 +346,19 @@ func leafCount(v reflect.Value, limit int64) int64 {
 			}
 		case reflect.Interface, reflect.Pointer:
 			if v.IsNil() {
-				n++
+				n = mulAdd(1, wid, n)
 			} else {
 				walk(v.Elem(), depth+1)
 			}
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+			reflect.Float32, reflect.Float64:
+			n = mulAdd(1, wid+prec, n)
+		case reflect.Complex64, reflect.Complex128:
+			// fmt pads the real and the imaginary parts.
+			n = mulAdd(2, wid+prec, n)
 		default:
-			n++
+			n = mulAdd(1, wid, n)
 		}
 	}
 	walk(v, 0)

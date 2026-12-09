@@ -348,6 +348,10 @@ type renderTemplateParameters struct { //nolint:unused // read by the swagger ge
 // returns, and the rendered value, is limited to 1 MiB, the values the functions of one render return to 16 MiB in
 // total, and the lists until, untilStep and seq build to 65536 items.
 //
+// These limits bound memory, not CPU time: a template that loops without producing output runs until it ends, and
+// the render cannot be cancelled. Serve this API to trusted callers only, or run the dry-run endpoints on a separate
+// instance with CPU limits and no proxy traffic.
+//
 // Served only when `serve.api.dry_run.enabled` is true.
 //
 //	Consumes:
