@@ -135,14 +135,6 @@ func TestDryRunMatchRules(t *testing.T) {
 		})
 	}
 
-	t.Run("a rule that fails to compile", func(t *testing.T) {
-		var res api.MatchRulesResponse
-		require.Equal(t, http.StatusOK, postJSON(t, server, api.DryRunMatchPath,
-			`{"method":"GET","url":"https://example.com/","rules":[`+rawRule("bad", "https://example.com/<[a-z>")+`]}`, &res))
-		assert.Equal(t, api.MatchVerdictError, res.Verdict)
-		assert.NotEmpty(t, res.Error)
-	})
-
 	t.Run("loaded rules", func(t *testing.T) {
 		var rules []rule.Rule
 		require.NoError(t, json.Unmarshal([]byte(inline), &rules))
@@ -159,6 +151,10 @@ func TestDryRunMatchRules(t *testing.T) {
 		`{"method":"GET","url":"/relative"}`,
 		`{"method":"GET","url":"https://example.com/","unknown":true}`,
 		`{"method":"GET","url":"https://example.com/","rules":[{"id":"no-match"}]}`,
+		// A rule that fails to compile, or whose handlers fail validation, is not loaded by the proxy.
+		`{"method":"GET","url":"https://example.com/","rules":[` + rawRule("bad", "https://example.com/<[a-z>") + `]}`,
+		`{"method":"GET","url":"https://example.com/","rules":[` + strings.Replace(rawRule("denied", "https://example.com/<.*>"), `"allow"`, `"deny"`, 1) + `]}`,
+		`{"method":"GET","url":"https://example.com/","rules":[{"id":"no-handlers","match":{"url":"https://example.com/<.*>","methods":["GET"]}}]}`,
 		`not json`,
 		`{"method":"GET","url":"https://example.com/"} {"method":"POST"}`,
 		`{"method":"GET","url":"https://example.com/"}` + strings.Repeat(" ", 1<<20),
@@ -198,6 +194,21 @@ func TestDryRunRenderTemplate(t *testing.T) {
 			expected: api.RenderTemplateResponse{Value: "ALICE"},
 		},
 		{
+			name:     "ranges as sprig builds them",
+			template: `{{ untilStep 5 10 9223372036854775807 }} {{ untilStep 0 -10 -3 }} {{ until -2 }} {{ untilStep 3 1 1 }} {{ seq 3 1 }}|{{ seq 0 2 5 }}|{{ seq 5 1 0 }}`,
+			expected: api.RenderTemplateResponse{Value: "[5] [0 -3 -6 -9] [0 -1] [] 3 2 1|0 2 4|"},
+		},
+		{
+			name:     "string functions within the limits",
+			template: `{{ $l := list }}{{ range until 3 }}{{ $l = append $l "a" }}{{ end }}{{ join "," $l }} {{ replace "o" "0" "foo" }} {{ printf "%5.2f|%-3s|%%" 3.14159 "a" }} {{ regexReplaceAll "(o)" "foo" "[$1]" }} {{ wrapWith 2 "/" "abcd" }} {{ urlquery "a b" }}`,
+			expected: api.RenderTemplateResponse{Value: "a,a,a f00  3.14|a  |% f[o][o] ab/cd a+b"},
+		},
+		{
+			name:     "session data as an argument",
+			template: `{{ .Extra | toJson }}`,
+			expected: api.RenderTemplateResponse{Value: `{"org":"acme"}`},
+		},
+		{
 			name:     "missing key",
 			template: `{{ .Extra.missing }}`,
 			expected: api.RenderTemplateResponse{Value: "<no value>"},
@@ -231,6 +242,21 @@ func TestDryRunRenderTemplate(t *testing.T) {
 		`{{ randAlpha 1073741824 }}`,
 		`{{ randBytes 1073741824 }}`,
 		`{{ range until 60000 }}{{ repeat 1000 "x" }}{{ end }}`,
+		`{{ untilStep -9223372036854775808 9223372036854775807 140737488355328 }}`,
+		`{{ seq 9223372036854775807 }}`,
+		// Values a render keeps without writing them.
+		`{{ range until 100 }}{{ $_ := repeat 1000000 "x" }}{{ end }}`,
+		`{{ $l := list }}{{ range until 4096 }}{{ $l = append $l (repeat 1000000 "x") }}{{ end }}`,
+		`{{ $d := dict }}{{ range $i := until 64 }}{{ $_ := set $d (toString $i) (repeat 1000000 "x") }}{{ end }}`,
+		`{{ $d := dict }}{{ $_ := set $d "self" $d }}`,
+		// Results that are a product of the arguments.
+		`{{ join (repeat 1000 "x") (until 60000) }}`,
+		`{{ replace "" (repeat 2000 "y") (repeat 2000 "x") }}`,
+		`{{ regexReplaceAll "" (repeat 2000 "x") (repeat 2000 "y") }}`,
+		`{{ regexReplaceAllLiteral "x" (repeat 2000 "x") (repeat 2000 "y") }}`,
+		`{{ wrapWith 1 (repeat 2000 "y") (repeat 2000 "x") }}`,
+		`{{ printf "%2000000d" 1 }}`,
+		`{{ printf "%*d" 2000000 1 }}`,
 	} {
 		t.Run("size is bounded: "+tpl, func(t *testing.T) {
 			var res api.RenderTemplateResponse

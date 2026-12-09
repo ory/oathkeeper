@@ -169,6 +169,7 @@ type MatchRulesRequest struct {
 	// required: true
 	URL string `json:"url"`
 	// Access rules to match against, in the same format as a rules file. When omitted, the loaded rules are used.
+	// Each rule must pass the validation of POST /rules/validate, otherwise the request fails with 400.
 	Rules []json.RawMessage `json:"rules,omitempty"`
 }
 
@@ -256,8 +257,10 @@ func (h *DryRunHandler) matchRules(w http.ResponseWriter, r *http.Request) {
 				h.r.Writer().WriteError(w, r, herodot.ErrBadRequest().WithReasonf("rules[%d]: %s", i, err))
 				return
 			}
-			if rules[i].Match == nil {
-				h.r.Writer().WriteError(w, r, herodot.ErrBadRequest().WithReasonf("rules[%d] (%s): match is required", i, rules[i].ID))
+			// The proxy does not load a rule that fails validation, so
+			// such a rule must not get the verdict one.
+			if err := validateRule(rules[i], strategy, h.r.RuleValidator()); err != nil {
+				h.r.Writer().WriteError(w, r, herodot.ErrBadRequest().WithReasonf("rules[%d] (%s): %s", i, rules[i].ID, errorWithReason(err)))
 				return
 			}
 		}
@@ -334,9 +337,9 @@ type renderTemplateParameters struct { //nolint:unused // read by the swagger ge
 //
 // Executes a template against an authentication session with the template engine and functions the header, cookie,
 // id_token and remote_json handlers use, except env, expandenv and getHostByName, which fail here so that the endpoint
-// does not disclose the environment of the Oathkeeper process or reach the network. The functions that build a value
-// of a requested size (repeat, indent, until, seq, rand...) and the rendered value are limited to 1 MiB, and lists to
-// 65536 items.
+// does not disclose the environment of the Oathkeeper process or reach the network. Every value a function takes or
+// returns, and the rendered value, is limited to 1 MiB, the values the functions of one render return to 16 MiB in
+// total, and the lists until, untilStep and seq build to 65536 items.
 //
 // Served only when `serve.api.dry_run.enabled` is true.
 //
@@ -380,7 +383,7 @@ func (h *DryRunHandler) renderTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var res RenderTemplateResponse
-	t, err := x.NewTemplate("dry_run").Funcs(dryRunTemplateFuncs).Parse(req.Template)
+	t, err := x.NewTemplate("dry_run").Funcs(newDryRunTemplateFuncs()).Parse(req.Template)
 	if err != nil {
 		res.Error = err.Error()
 		h.r.Writer().Write(w, r, &res)
