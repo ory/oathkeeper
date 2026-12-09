@@ -5,14 +5,16 @@ package api
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
-// dryRunMaxRegexRefs bounds the distinct $ references of a replacement that
-// regexReplaceSize measures one by one; above it, the size is estimated.
-const dryRunMaxRegexRefs = 8
+// dryRunMaxRegexRefs bounds the distinct $ references to groups of the
+// expression that regexReplaceSize measures one by one, each with one more
+// pass over the source; above it, the size is estimated.
+const dryRunMaxRegexRefs = 32
 
 // regexReplaceSize returns the length of re.ReplaceAllString(s, repl), or of
 // re.ReplaceAllLiteralString(s, repl) when literal is set, without building
@@ -33,6 +35,12 @@ func regexReplaceSize(re *regexp.Regexp, s, repl string, literal bool) int64 {
 	}
 
 	lit, refs := parseReplacement(repl)
+	// A reference to no group of the expression expands to nothing.
+	for ref := range refs {
+		if !referencesGroup(re, ref) {
+			delete(refs, ref)
+		}
+	}
 	if len(refs) > dryRunMaxRegexRefs {
 		// Each reference expands to a capture, which is part of its match.
 		var n int64
@@ -110,4 +118,14 @@ func extractReference(str string) (name, rest string, ok bool) {
 		i++
 	}
 	return name, str[i:], true
+}
+
+// referencesGroup reports whether expanding the reference name can copy a
+// capture of re. As in regexp's expand, a name of digits below 1e8 without a
+// leading zero is a group number, and any other name is a group name.
+func referencesGroup(re *regexp.Regexp, name string) bool {
+	if n, err := strconv.Atoi(name); err == nil && n >= 0 && n < 1e8 && (name == "0" || name[0] != '0') {
+		return n <= re.NumSubexp()
+	}
+	return re.SubexpIndex(name) >= 0
 }

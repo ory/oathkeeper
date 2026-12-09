@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -83,7 +84,13 @@ func TestDryRunPrintfIsBounded(t *testing.T) {
 		"dynamic widths": func() { dryRunPrintf("%[1]*[2]d%[1]*[2]d", 1000000, 1) },
 		"padded slice":   func() { dryRunPrintf("%100v", make([]int, 20000)) },
 		"padded %T arg":  func() { dryRunPrintf("%[1]T %100[1]v", make([]int, 20000)) },
-		"extra args":     func() { dryRunPrintf("", big, big, big, big, big, big, big, big, big, big, big) },
+		"padded empty byte slices": func() {
+			dryRunPrintf("%1000000s", []interface{}{[]byte{}, []byte{}})
+		},
+		"padded stringers": func() {
+			dryRunPrintf("%1000000s", []interface{}{errors.New(""), errors.New("")})
+		},
+		"extra args": func() { dryRunPrintf("", big, big, big, big, big, big, big, big, big, big, big) },
 	} {
 		assert.PanicsWithValue(t, errDryRunRenderTooLarge, call, name)
 	}
@@ -110,6 +117,8 @@ func TestDryRunReplaceSize(t *testing.T) {
 	assert.Len(t, regexReplaceAll("a", strings.Repeat("a", 600000), "b"), 600000)
 	assert.Len(t, regexReplaceAllLiteral("a", strings.Repeat("a", 400000), "$1"), 800000)
 	assert.Equal(t, "aaaa", regexReplaceAll("(a)x+", "a"+strings.Repeat("x", 300000), "$1$1$1$1"))
+	assert.Len(t, regexReplaceAll(strings.Repeat("(a)", 9)+"x+", strings.Repeat("a", 9)+strings.Repeat("x", 300000), "$1$2$3$4$5$6$7$8$9"), 9)
+	assert.Len(t, regexReplaceAll("(a)x+", "a"+strings.Repeat("x", 300000), "$1"+strings.Repeat("$9$z", 20)), 1)
 	join := funcs["join"].(func(string, interface{}) string)
 	assert.Len(t, join(strings.Repeat("x", 600000), []interface{}{"a", nil, "b"}), 600002)
 
@@ -126,10 +135,10 @@ func TestDryRunReplaceSize(t *testing.T) {
 }
 
 func TestRegexReplaceSize(t *testing.T) {
-	patterns := []string{"", "a", "(a)", "(a)x+", "(?P<n>a)(b)?", "(?P<n>x)|(?P<n>a)", "x*", "^", "\\b", "(é)"}
+	patterns := []string{"", "a", "(a)", "(a)x+", "(?P<n>a)(b)?", "(?P<n>x)|(?P<n>a)", "x*", "^", "\\b", "(é)", "(?P<01>a)(?P<_>x)"}
 	inputs := []string{"", "a", "aaa", "abab", "axxa", "é x é", "xaxbx"}
 	templates := []string{
-		"", "y", "$1", "${1}", "$1$1$1$1", "$$", "$", "${", "${1", "$n", "${n}z", "$10", "$01", "$2$n",
+		"", "y", "$1", "${1}", "$01", "${_}", "$100000000", "$9z", "$1$1$1$1", "$$", "$", "${", "${1", "$n", "${n}z", "$10", "$01", "$2$n",
 		"é$1€", "$1x", "${1}x", "$ $", "$_", "a$$1b",
 	}
 	for _, p := range patterns {
@@ -139,10 +148,23 @@ func TestRegexReplaceSize(t *testing.T) {
 				assert.Equal(t, int64(len(re.ReplaceAllString(s, tpl))), regexReplaceSize(re, s, tpl, false), "%q %q %q", p, s, tpl)
 				assert.Equal(t, int64(len(re.ReplaceAllLiteralString(s, tpl))), regexReplaceSize(re, s, tpl, true), "%q %q %q literal", p, s, tpl)
 			}
-			// More distinct references than are measured: the size is an
-			// upper bound.
-			many := "$1$2$3$4$5$6$7$8$9$n"
-			assert.GreaterOrEqual(t, regexReplaceSize(re, s, many, false), int64(len(re.ReplaceAllString(s, many))), "%q %q", p, s)
+			// References to groups the expression lacks expand to nothing,
+			// however many there are.
+			many := "$1$n"
+			for i := range dryRunMaxRegexRefs + 1 {
+				many += "${g" + strconv.Itoa(i) + "}"
+			}
+			assert.Equal(t, int64(len(re.ReplaceAllString(s, many))), regexReplaceSize(re, s, many, false), "%q %q", p, s)
 		}
 	}
+
+	// More distinct references to groups than are measured: the size is an
+	// upper bound.
+	re := regexp.MustCompile(strings.Repeat("(a)", dryRunMaxRegexRefs+1))
+	s := strings.Repeat("a", 3*(dryRunMaxRegexRefs+1))
+	var many string
+	for i := 1; i <= dryRunMaxRegexRefs+1; i++ {
+		many += "$" + strconv.Itoa(i) + "x"
+	}
+	assert.GreaterOrEqual(t, regexReplaceSize(re, s, many, false), int64(len(re.ReplaceAllString(s, many))))
 }

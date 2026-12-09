@@ -315,7 +315,9 @@ func printfIntFromArg(a []interface{}, argNum int) (num int, isInt bool, newArgN
 // padding returns an upper bound of the bytes that a width and precision
 // add when fmt prints v, or a value above limit. fmt pads each scalar of a
 // composite value to the width, and a precision sets the minimum number of
-// digits of a number; for strings and byte slices it only cuts.
+// digits of a number; for strings and byte slices it only cuts. A value
+// printed through one of its methods, and a byte slice or array printed as
+// a string, is padded once as a whole, even when it is empty.
 func padding(v reflect.Value, wid, prec, limit int64) int64 {
 	if wid <= 0 && prec <= 0 {
 		return 0
@@ -330,8 +332,19 @@ func padding(v reflect.Value, wid, prec, limit int64) int64 {
 			n = math.MaxInt64
 			return
 		}
+		if v.IsValid() && v.CanInterface() {
+			switch v.Interface().(type) {
+			case fmt.Formatter, fmt.Stringer, fmt.GoStringer, error:
+				n = mulAdd(1, wid, n)
+				return
+			}
+		}
 		switch v.Kind() {
 		case reflect.Slice, reflect.Array:
+			if v.Type().Elem().Kind() == reflect.Uint8 {
+				// %s, %q, %x and %X print it as one string.
+				n = mulAdd(1, wid, n)
+			}
 			for i := 0; i < v.Len() && n <= limit; i++ {
 				walk(v.Index(i), depth+1)
 			}
