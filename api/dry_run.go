@@ -147,6 +147,11 @@ func validateRule(rl *rule.Rule, strategy configuration.MatchingStrategy, v rule
 	if rl.Match == nil {
 		return errors.New("match is required")
 	}
+	// An empty pattern leaves the matching engines without a compiled
+	// pattern, so it must not reach the probe.
+	if rl.Match.GetURL() == "" {
+		return errors.New("match.url is required")
+	}
 	// Compile the pattern: IsMatching compiles it before matching, whatever
 	// the URL. The probe copies the pattern so rl keeps no compiled state.
 	probe := &rule.Rule{Match: &rule.Match{URL: rl.Match.GetURL(), Methods: []string{http.MethodGet}}}
@@ -181,8 +186,10 @@ type MatchRulesResponse struct {
 	URL string `json:"url"`
 	// The IDs of the matching rules, in order.
 	Matched []string `json:"matched"`
-	// one: the proxy serves the request with the matching rule; none: it answers 404; multiple: it answers 500;
-	// error: a rule failed to match (for example a regular expression timeout) and it answers 500.
+	// one: exactly one rule matched, and the proxy handles the request with it; none: it answers 404; multiple: it
+	// answers 500; error: a rule failed to match (for example a regular expression timeout) and it answers 500.
+	// The verdict is about matching only: a loaded rule that failed validation still matches, and the proxy then
+	// rejects the request when it runs the rule's handlers.
 	Verdict string `json:"verdict"`
 	// The rule's capture groups, as mutators see them in .MatchContext.RegexpCaptureGroups. Set when the verdict is
 	// one and the matching strategy is regexp.

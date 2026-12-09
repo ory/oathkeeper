@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"text/template"
@@ -43,9 +44,10 @@ var (
 //   - env, expandenv and getHostByName, which read the environment of the
 //     Oathkeeper process or the network, fail;
 //   - until, untilStep and seq build at most dryRunMaxRenderItems values, and
-//     the functions whose result size is an argument (repeat, indent, rand...,
-//     printf widths) or a product of their arguments (join, replace, wrapWith,
-//     regexReplaceAll...) check that size before they build the value;
+//     the functions whose result size is an argument (repeat, indent, rand...)
+//     or grows with their arguments (join, replace, wrapWith,
+//     regexReplaceAll..., printf) check that size before they build the
+//     value;
 //   - every function, the text/template builtins that build strings
 //     included, fails when an argument or its result exceeds
 //     dryRunMaxRenderBytes, or when the results of the render's calls exceed
@@ -99,22 +101,33 @@ func dryRunCheckedFuncs(sprigFuncs template.FuncMap) template.FuncMap {
 			return f(count)
 		}
 	}
-	// The result of a replacement is at most the source with the
-	// replacement inserted at each of its len(s)+1 positions, and a
-	// replacement expands each $ reference to at most the whole source.
+	// Each match is replaced by repl with its $ references expanded. A
+	// reference expands to a capture, which is part of the match, so the
+	// expansion is at most len(repl) plus the match for each $ in repl.
 	regexReplace := func(name string, literal bool) interface{} {
-		bound := func(s, repl string) {
-			n := int64(len(repl))
-			if !literal {
-				n += int64(strings.Count(repl, "$")) * int64(len(s))
+		bound := func(regex, s, repl string) {
+			re, err := regexp.Compile(regex)
+			if err != nil {
+				return // The function reports the error.
 			}
-			checkSize(mulAdd(int64(len(s))+1, n, int64(len(s))))
+			var refs, count, matched int64
+			if !literal {
+				refs = int64(strings.Count(repl, "$"))
+			}
+			// ReplaceAllStringFunc visits the matches ReplaceAllString
+			// replaces; returning "" keeps its result within len(s).
+			re.ReplaceAllStringFunc(s, func(m string) string {
+				count++
+				matched += int64(len(m))
+				return ""
+			})
+			checkSize(mulAdd(count, int64(len(repl)), mulAdd(refs, matched, int64(len(s))-matched)))
 		}
 		switch f := sprigFuncs[name].(type) {
 		case func(string, string, string) string:
-			return func(regex, s, repl string) string { bound(s, repl); return f(regex, s, repl) }
+			return func(regex, s, repl string) string { bound(regex, s, repl); return f(regex, s, repl) }
 		case func(string, string, string) (string, error):
-			return func(regex, s, repl string) (string, error) { bound(s, repl); return f(regex, s, repl) }
+			return func(regex, s, repl string) (string, error) { bound(regex, s, repl); return f(regex, s, repl) }
 		default:
 			panic(fmt.Sprintf("unexpected signature for %s: %T", name, f))
 		}
@@ -125,10 +138,7 @@ func dryRunCheckedFuncs(sprigFuncs template.FuncMap) template.FuncMap {
 		"expandenv":     unavailable("expandenv"),
 		"getHostByName": unavailable("getHostByName"),
 
-		"printf": func(format string, args ...interface{}) string {
-			checkSize(printfWidths(format))
-			return fmt.Sprintf(format, args...)
-		},
+		"printf": dryRunPrintf,
 		"repeat": func(count int, s string) string {
 			checkSize(mulAdd(int64(count), int64(len(s)), 0))
 			return repeat(count, s)
@@ -152,8 +162,11 @@ func dryRunCheckedFuncs(sprigFuncs template.FuncMap) template.FuncMap {
 			checkSize(mulAdd(int64(len(str))+1, int64(len(sep)), int64(len(str))))
 			return wrapWith(l, sep, str)
 		},
+		// replace replaces the strings.Count(src, old) matches of old.
 		"replace": func(old, new, src string) string {
-			checkSize(mulAdd(int64(len(src))+1, int64(len(new)), int64(len(src))))
+			if len(new) > len(old) {
+				checkSize(mulAdd(int64(strings.Count(src, old)), int64(len(new)-len(old)), int64(len(src))))
+			}
 			return replace(old, new, src)
 		},
 		"regexReplaceAll":            regexReplace("regexReplaceAll", false),
@@ -273,42 +286,6 @@ func checkIndentSize(spaces int, s string) {
 	checkSize(mulAdd(int64(spaces), lines, int64(len(s))))
 }
 
-// printfWidths returns the sum of the widths and precisions in a printf
-// format, the padding the format can add, or math.MaxInt64 when a width or
-// precision comes from an argument.
-func printfWidths(format string) int64 {
-	var total int64
-directives:
-	for i := 0; i < len(format); i++ {
-		if format[i] != '%' {
-			continue
-		}
-		for i++; i < len(format); i++ {
-			c := format[i]
-			switch {
-			case c == '*':
-				return math.MaxInt64
-			case c >= '0' && c <= '9':
-				j := i
-				for j < len(format) && format[j] >= '0' && format[j] <= '9' {
-					j++
-				}
-				n, err := strconv.ParseInt(format[i:j], 10, 64)
-				if err != nil {
-					return math.MaxInt64
-				}
-				total = mulAdd(1, total, n)
-				i = j - 1
-			case strings.IndexByte("+-# .[]", c) >= 0:
-			default:
-				// The verb ends the directive; %% prints a percent sign.
-				continue directives
-			}
-		}
-	}
-	return total
-}
-
 // renderBudget counts the bytes that the function calls of one render
 // return.
 type renderBudget struct {
@@ -324,8 +301,13 @@ func (b *renderBudget) bound(f interface{}) interface{} {
 	return reflect.MakeFunc(ft, func(args []reflect.Value) []reflect.Value {
 		var in int64
 		for _, a := range args {
-			in += valueSize(a, dryRunMaxRenderBytes-in)
-			checkSize(in)
+			// Compare before adding: valueSize returns math.MaxInt64 for a
+			// value nested too deeply, which would wrap the sum.
+			n := valueSize(a, dryRunMaxRenderBytes-in)
+			if n > dryRunMaxRenderBytes-in {
+				panic(errDryRunRenderTooLarge)
+			}
+			in += n
 		}
 		var out []reflect.Value
 		if ft.IsVariadic() {

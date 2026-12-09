@@ -5,8 +5,10 @@ package api_test
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -73,10 +75,11 @@ func TestDryRunValidateRules(t *testing.T) {
 		rawRule("bad-pattern", "https://example.com/<[a-z>")+`,`+
 		`{"id":"disabled-handler","match":{"url":"https://example.com/","methods":["GET"]},"authenticators":[{"handler":"anonymous"}],"authorizer":{"handler":"deny"},"mutators":[{"handler":"noop"}]},`+
 		`{"id":"no-match","authenticators":[{"handler":"anonymous"}],"authorizer":{"handler":"allow"},"mutators":[{"handler":"noop"}]},`+
-		`{"id":42}`+
+		`{"id":42},`+
+		rawRule("empty-url", "", "POST")+
 		`]}`, &res))
 
-	require.Len(t, res.Rules, 5)
+	require.Len(t, res.Rules, 6)
 	assert.Equal(t, api.RuleValidation{ID: "ok", Valid: true}, res.Rules[0])
 
 	assert.Equal(t, "bad-pattern", res.Rules[1].ID)
@@ -92,6 +95,8 @@ func TestDryRunValidateRules(t *testing.T) {
 
 	assert.False(t, res.Rules[4].Valid)
 	assert.NotEmpty(t, res.Rules[4].Error)
+
+	assert.Equal(t, api.RuleValidation{ID: "empty-url", Error: "match.url is required"}, res.Rules[5])
 }
 
 func TestDryRunMatchRules(t *testing.T) {
@@ -154,6 +159,7 @@ func TestDryRunMatchRules(t *testing.T) {
 		// A rule that fails to compile, or whose handlers fail validation, is not loaded by the proxy.
 		`{"method":"GET","url":"https://example.com/","rules":[` + rawRule("bad", "https://example.com/<[a-z>") + `]}`,
 		`{"method":"GET","url":"https://example.com/","rules":[` + strings.Replace(rawRule("denied", "https://example.com/<.*>"), `"allow"`, `"deny"`, 1) + `]}`,
+		`{"method":"GET","url":"https://example.com/","rules":[` + rawRule("empty-url", "", "POST") + `]}`,
 		`{"method":"GET","url":"https://example.com/","rules":[{"id":"no-handlers","match":{"url":"https://example.com/<.*>","methods":["GET"]}}]}`,
 		`not json`,
 		`{"method":"GET","url":"https://example.com/"} {"method":"POST"}`,
@@ -195,13 +201,13 @@ func TestDryRunRenderTemplate(t *testing.T) {
 		},
 		{
 			name:     "ranges as sprig builds them",
-			template: `{{ untilStep 5 10 9223372036854775807 }} {{ untilStep 0 -10 -3 }} {{ until -2 }} {{ untilStep 3 1 1 }} {{ seq 3 1 }}|{{ seq 0 2 5 }}|{{ seq 5 1 0 }}`,
+			template: `{{ untilStep 5 10 ` + maxInt + ` }} {{ untilStep 0 -10 -3 }} {{ until -2 }} {{ untilStep 3 1 1 }} {{ seq 3 1 }}|{{ seq 0 2 5 }}|{{ seq 5 1 0 }}`,
 			expected: api.RenderTemplateResponse{Value: "[5] [0 -3 -6 -9] [0 -1] [] 3 2 1|0 2 4|"},
 		},
 		{
 			name:     "string functions within the limits",
-			template: `{{ $l := list }}{{ range until 3 }}{{ $l = append $l "a" }}{{ end }}{{ join "," $l }} {{ replace "o" "0" "foo" }} {{ printf "%5.2f|%-3s|%%" 3.14159 "a" }} {{ regexReplaceAll "(o)" "foo" "[$1]" }} {{ wrapWith 2 "/" "abcd" }} {{ urlquery "a b" }}`,
-			expected: api.RenderTemplateResponse{Value: "a,a,a f00  3.14|a  |% f[o][o] ab/cd a+b"},
+			template: `{{ $l := list }}{{ range until 3 }}{{ $l = append $l "a" }}{{ end }}{{ join "," $l }} {{ replace "o" "0" "foo" }} {{ printf "%5.2f|%-3s|%%|%*s" 3.14159 "a" 3 "b" }} {{ regexReplaceAll "(o)" "foo" "[$1]" }} {{ wrapWith 2 "/" "abcd" }} {{ urlquery "a b" }}`,
+			expected: api.RenderTemplateResponse{Value: "a,a,a f00  3.14|a  |%|  b f[o][o] ab/cd a+b"},
 		},
 		{
 			name:     "session data as an argument",
@@ -242,8 +248,9 @@ func TestDryRunRenderTemplate(t *testing.T) {
 		`{{ randAlpha 1073741824 }}`,
 		`{{ randBytes 1073741824 }}`,
 		`{{ range until 60000 }}{{ repeat 1000 "x" }}{{ end }}`,
-		`{{ untilStep -9223372036854775808 9223372036854775807 140737488355328 }}`,
-		`{{ seq 9223372036854775807 }}`,
+		// Ranges whose span overflows int: the step gives about 2^17 values.
+		`{{ untilStep ` + minInt + ` ` + maxInt + ` ` + strconv.Itoa(math.MaxInt>>16) + ` }}`,
+		`{{ seq ` + maxInt + ` }}`,
 		// Values a render keeps without writing them.
 		`{{ range until 100 }}{{ $_ := repeat 1000000 "x" }}{{ end }}`,
 		`{{ $l := list }}{{ range until 4096 }}{{ $l = append $l (repeat 1000000 "x") }}{{ end }}`,
@@ -256,7 +263,8 @@ func TestDryRunRenderTemplate(t *testing.T) {
 		`{{ regexReplaceAllLiteral "x" (repeat 2000 "x") (repeat 2000 "y") }}`,
 		`{{ wrapWith 1 (repeat 2000 "y") (repeat 2000 "x") }}`,
 		`{{ printf "%2000000d" 1 }}`,
-		`{{ printf "%*d" 2000000 1 }}`,
+		`{{ printf "%[1]*[2]d%[1]*[2]d" 1000000 1 }}`,
+		`{{ printf (repeat 30000 "%[1]s") (repeat 100000 "x") }}`,
 	} {
 		t.Run("size is bounded: "+tpl, func(t *testing.T) {
 			var res api.RenderTemplateResponse
@@ -275,6 +283,11 @@ func TestDryRunRenderTemplate(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, postJSON(t, server, api.DryRunRenderPath,
 		`{"template":"x","session":{"match_context":{"url":"/relative"}}}`, nil))
 }
+
+var (
+	minInt = strconv.Itoa(math.MinInt)
+	maxInt = strconv.Itoa(math.MaxInt)
+)
 
 func truncate(s string) string {
 	if len(s) > 80 {
